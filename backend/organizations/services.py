@@ -15,6 +15,7 @@ from .exceptions import (
     InvalidOrganizationNameError,
     MembershipNotFoundError,
     MembershipPermissionDeniedError,
+    MembershipAlreadyExistsError,
     OrganizationNotFoundError,
     SlugGenerationError,
 )
@@ -279,7 +280,12 @@ def _validate_membership_actor(*, actor):
 
 
 def _lock_membership_users(*, actor, target_user):
-    """Fetch and lock membership users in deterministic UUID order."""
+    """Fetch and lock membership users in deterministic UUID order.
+
+    Invalid or missing target users are returned as None so that
+    the caller can verify owner authorization before raising
+    target-specific validation errors.
+    """
 
     if not transaction.get_connection().in_atomic_block:
         raise RuntimeError(
@@ -288,13 +294,20 @@ def _lock_membership_users(*, actor, target_user):
 
     actor_id = _validate_membership_actor(actor=actor)
 
-    target_user_id = _validate_membership_user_reference(
-        user=target_user
-    )
+    try:
+        target_user_id = _validate_membership_user_reference(
+            user=target_user
+        )
+
+    except InvalidMembershipUserError:
+        target_user_id = None
 
     User = get_user_model()
 
-    user_ids = {actor_id, target_user_id}
+    user_ids = {actor_id}
+
+    if target_user_id is not None:
+        user_ids.add(target_user_id)
 
     locked_users = {
         user.pk: user
@@ -311,15 +324,11 @@ def _lock_membership_users(*, actor, target_user):
             "Membership actor does not exist."
         )
 
-    if target_user_id not in locked_users:
-        raise InvalidMembershipUserError(
-            "Target membership user does not exist."
-        )
-
     locked_actor = locked_users[actor_id]
-    locked_target = locked_users[target_user_id]
 
     _validate_membership_account(user=locked_actor)
+
+    locked_target = locked_users.get(target_user_id)
 
     return locked_actor, locked_target
 
@@ -427,3 +436,88 @@ def _get_organization_membership(*, organization, membership_id):
         ) from exc
 
     return membership
+
+
+def _ensure_membership_does_not_exist(
+    *,
+    organization,
+    user,
+):
+    """Reject duplicate active or inactive memberships.
+
+    The caller must verify owner authorization and lock
+    the organization within the same atomic transaction
+    before calling this helper.
+    """
+
+    if not transaction.get_connection().in_atomic_block:
+        raise RuntimeError(
+            "Duplicate membership validation requires "
+            "an atomic transaction."
+        )
+
+    if OrganizationMembership.objects.filter(
+        organization_id=organization.pk,
+        user_id=user.pk,
+    ).exists():
+        raise MembershipAlreadyExistsError(
+            "This user already has a membership "
+            "in this organization."
+        )
+
+
+def add_organization_membership(
+    *,
+    actor,
+    organization,
+    target_user,
+    role,
+):
+    """Create an active membership in an authorized organization.
+
+    This internal service must be called by a trusted workflow.
+    Invitation acceptance and consent are handled separately.
+    """
+
+    with transaction.atomic():
+
+        locked_actor, locked_target = _lock_membership_users(
+            actor=actor,
+            target_user=target_user,
+        )
+
+        locked_organization = _get_locked_organization(
+            organization=organization,
+        )
+
+        _get_authorized_owner(
+            actor=locked_actor,
+            organization=locked_organization,
+        )
+
+        if locked_target is None:
+            raise InvalidMembershipUserError(
+                "Target membership user does not exist."
+            )
+
+        _validate_membership_account(
+            user=locked_target,
+        )
+
+        validated_role = _validate_membership_role(
+            role=role,
+        )
+
+        _ensure_membership_does_not_exist(
+            organization=locked_organization,
+            user=locked_target,
+        )
+
+        membership = OrganizationMembership.objects.create(
+            organization=locked_organization,
+            user=locked_target,
+            role=validated_role,
+            is_active=True,
+        )
+
+        return membership
