@@ -7,15 +7,17 @@ from django.utils.text import slugify
 from .exceptions import (
     AuthenticationRequiredError,
     EmailNotVerifiedError,
+    InactiveMembershipError,
     InactiveOrganizationError,
     InactiveUserError,
     InvalidMembershipRoleError,
     InvalidMembershipUserError,
     InvalidOrganizationCreatorError,
     InvalidOrganizationNameError,
+    LastActiveOwnerError,
+    MembershipAlreadyExistsError,
     MembershipNotFoundError,
     MembershipPermissionDeniedError,
-    MembershipAlreadyExistsError,
     OrganizationNotFoundError,
     SlugGenerationError,
 )
@@ -438,6 +440,95 @@ def _get_organization_membership(*, organization, membership_id):
     return membership
 
 
+def _find_membership_target_user(
+    *,
+    organization,
+    membership_id,
+):
+    """Identify a target user before acquiring membership locks.
+
+    This preliminary lookup does not authorize the operation.
+
+    Invalid or missing memberships return None so that the
+    caller can verify owner authorization before exposing
+    membership-specific errors.
+    """
+
+    if not transaction.get_connection().in_atomic_block:
+        raise RuntimeError(
+            "Target membership lookup requires "
+            "an atomic transaction."
+        )
+
+    if (
+        not isinstance(organization, Organization)
+        or organization.pk is None
+        or organization._state.adding
+    ):
+        return None
+
+    if not isinstance(membership_id, (UUID, str)):
+        return None
+
+    try:
+        membership_id = UUID(str(membership_id))
+
+    except ValueError:
+        return None
+
+    membership = (
+        OrganizationMembership.objects
+        .select_related("user")
+        .filter(
+            pk=membership_id,
+            organization_id=organization.pk,
+        )
+        .first()
+    )
+
+    if membership is None:
+        return None
+
+    return membership.user
+
+
+def _ensure_another_eligible_owner_exists(
+    *,
+    organization,
+    excluded_membership_id,
+):
+    """Ensure an organization retains another eligible owner.
+
+    The caller must lock the organization and verify owner
+    authorization within the same atomic transaction.
+    """
+
+    if not transaction.get_connection().in_atomic_block:
+        raise RuntimeError(
+            "Last-owner validation requires "
+            "an atomic transaction."
+        )
+
+    another_owner_exists = (
+        OrganizationMembership.objects
+        .filter(
+            organization_id=organization.pk,
+            role=OrganizationMembership.Role.OWNER,
+            is_active=True,
+            user__is_active=True,
+            user__is_email_verified=True,
+        )
+        .exclude(pk=excluded_membership_id)
+        .exists()
+    )
+
+    if not another_owner_exists:
+        raise LastActiveOwnerError(
+            "The organization must retain at least "
+            "one eligible active owner."
+        )
+
+
 def _ensure_membership_does_not_exist(
     *,
     organization,
@@ -518,6 +609,89 @@ def add_organization_membership(
             user=locked_target,
             role=validated_role,
             is_active=True,
+        )
+
+        return membership
+
+
+def change_organization_membership_role(
+    *,
+    actor,
+    organization,
+    membership_id,
+    new_role,
+):
+    """Change an active membership's role atomically.
+
+    Promotions require an eligible target account.
+    Demotions must preserve another eligible owner.
+    Repeated requests for the current role are no-ops.
+    """
+
+    with transaction.atomic():
+
+        _validate_membership_actor(actor=actor)
+
+        target_user = _find_membership_target_user(
+            organization=organization,
+            membership_id=membership_id,
+        )
+
+        locked_actor, locked_target = _lock_membership_users(
+            actor=actor,
+            target_user=target_user,
+        )
+
+        locked_organization = _get_locked_organization(
+            organization=organization,
+        )
+
+        _get_authorized_owner(
+            actor=locked_actor,
+            organization=locked_organization,
+        )
+
+        membership = _get_organization_membership(
+            organization=locked_organization,
+            membership_id=membership_id,
+        )
+
+        if (
+            locked_target is None
+            or membership.user_id != locked_target.pk
+        ):
+            raise MembershipNotFoundError(
+                "The requested membership could not "
+                "be safely resolved."
+            )
+
+        if not membership.is_active:
+            raise InactiveMembershipError(
+                "Only active memberships can change roles."
+            )
+
+        validated_role = _validate_membership_role(
+            role=new_role,
+        )
+
+        if membership.role == validated_role:
+            return membership
+
+        if validated_role == OrganizationMembership.Role.OWNER:
+            _validate_membership_account(
+                user=locked_target,
+            )
+
+        elif membership.role == OrganizationMembership.Role.OWNER:
+            _ensure_another_eligible_owner_exists(
+                organization=locked_organization,
+                excluded_membership_id=membership.pk,
+            )
+
+        membership.role = validated_role
+
+        membership.save(
+            update_fields=["role", "updated_at"],
         )
 
         return membership
